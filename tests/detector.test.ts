@@ -102,6 +102,7 @@ beforeEach(() => {
 afterEach(() => {
   destroyDebugCssOverflow();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 /* --------------------------------------------------------------------------
@@ -213,6 +214,66 @@ describe("scan", () => {
     stubOffsetWidth(child, 1200);
     stubRectRight(child, 500);
     expect(scan(document, null)).not.toContain(child);
+  });
+
+  it("skips elements inside a horizontally clipped container (overflow-x: hidden)", () => {
+    setInnerWidth(800);
+    const clipper = document.createElement("div");
+    clipper.style.overflowX = "hidden";
+    document.body.appendChild(clipper);
+    const child = document.createElement("div");
+    clipper.appendChild(child);
+    stubOffsetWidth(child, 1200);
+    stubRectRight(child, 500);
+    expect(scan(document, null)).not.toContain(child);
+  });
+
+  it.each(["hidden", "auto", "scroll"])(
+    "skips elements inside a container using the overflow shorthand (%s)",
+    (value) => {
+      setInnerWidth(800);
+      const clipper = document.createElement("div");
+      clipper.style.overflow = value;
+      document.body.appendChild(clipper);
+      const child = document.createElement("div");
+      clipper.appendChild(child);
+      stubOffsetWidth(child, 1200);
+      stubRectRight(child, 500);
+      expect(scan(document, null)).not.toContain(child);
+    },
+  );
+
+  it("caches computed styles per ancestor during a scan", () => {
+    setInnerWidth(800);
+    const clipper = document.createElement("div");
+    clipper.style.overflowX = "auto";
+    document.body.appendChild(clipper);
+    for (let i = 0; i < 3; i++) {
+      const child = document.createElement("div");
+      clipper.appendChild(child);
+      stubOffsetWidth(child, 1200);
+      stubRectRight(child, 500);
+    }
+
+    const getComputedStyle = vi.spyOn(window, "getComputedStyle");
+    expect(scan(document, null)).toEqual([]);
+    expect(
+      getComputedStyle.mock.calls.filter(([el]) => el === clipper),
+    ).toHaveLength(1);
+  });
+
+  it("still reports a clipping ancestor that itself overflows the viewport", () => {
+    setInnerWidth(800);
+    const clipper = document.createElement("div");
+    clipper.style.overflowX = "auto";
+    document.body.appendChild(clipper);
+    stubOffsetWidth(clipper, 1200);
+    stubRectRight(clipper, 500);
+    const child = document.createElement("div");
+    clipper.appendChild(child);
+    stubOffsetWidth(child, 1200);
+    stubRectRight(child, 500);
+    expect(scan(document, null)).toEqual([clipper]);
   });
 
   it("produces human-readable selectors and hotkey parsing", () => {
@@ -464,6 +525,24 @@ describe("initDebugCssOverflow", () => {
     expect(el.classList.contains("dcso-is-overflowing")).toBe(true);
   });
 
+  it("drops stale .dcso-is-overflowing markers when highlight is toggled off", () => {
+    setInnerWidth(800);
+    const controller = initDebugCssOverflow({ storagePrefix: "test:" });
+    expect(controller).not.toBeNull();
+
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    stubRectRight(el, 1000);
+    controller!.setHighlighted(true);
+    expect(el.classList.contains("dcso-is-overflowing")).toBe(true);
+
+    // The element no longer overflows when the toggle is switched off.
+    stubRectRight(el, 500);
+    controller!.setHighlighted(false);
+    expect(el.classList.contains("dcso-highlighted")).toBe(false);
+    expect(el.classList.contains("dcso-is-overflowing")).toBe(false);
+  });
+
   it("hides the metrics badge in minimized state when the toggle is off", () => {
     const controller = initDebugCssOverflow({ storagePrefix: "test:" });
     expect(controller).not.toBeNull();
@@ -661,6 +740,54 @@ describe("initDebugCssOverflow", () => {
 
     destroyDebugCssOverflow();
     expect(document.getElementById("dcso-host")).toBeNull();
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * Initialization safety: synchronous <head> execution
+ * ------------------------------------------------------------------------ */
+
+describe("synchronous <head> initialization", () => {
+  it("observes documentElement for both observers", () => {
+    const mutationObserve = vi.spyOn(MutationObserver.prototype, "observe");
+    const resizeObserve = vi.fn();
+    class FakeResizeObserver {
+      observe = resizeObserve;
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    const controller = initDebugCssOverflow({ storagePrefix: "test:" });
+    expect(controller).not.toBeNull();
+    expect(mutationObserve).toHaveBeenCalledWith(
+      document.documentElement,
+      expect.objectContaining({
+        attributes: true,
+        childList: true,
+        subtree: true,
+      }),
+    );
+    expect(resizeObserve).toHaveBeenCalledWith(document.documentElement);
+  });
+
+  it("initializes when document.body does not exist yet", () => {
+    // Simulate a synchronous <head> script: the parser has not created the
+    // body element yet. `document.documentElement` is always available.
+    Object.defineProperty(document, "body", {
+      value: null,
+      configurable: true,
+    });
+
+    try {
+      expect(() =>
+        initDebugCssOverflow({ storagePrefix: "test:" }),
+      ).not.toThrow();
+      expect(document.getElementById("dcso-host")).not.toBeNull();
+    } finally {
+      Reflect.deleteProperty(document, "body");
+      destroyDebugCssOverflow();
+    }
   });
 });
 

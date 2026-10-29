@@ -11,6 +11,10 @@
  *
  * Highlight application is mutation-safe: classes are only added/removed when
  * their state actually changes, so the observers never loop on themselves.
+ *
+ * Layout work is split into a read phase (every measurement) and a write phase
+ * (widget/highlight mutations batched into one animation frame), so a refresh
+ * never forces a synchronous reflow between reads and writes.
  */
 
 import {
@@ -94,27 +98,47 @@ export function isExceedingViewport(el: Element, innerWidth: number): boolean {
   return rect.right > innerWidth + 1;
 }
 
+/** Computed `overflow` values that clip descendants on the horizontal axis. */
+const CLIPPING_OVERFLOW = new Set(["auto", "scroll", "hidden"]);
+
 /**
- * Walks up from `el` to find an ancestor with `overflow-x: auto` or
- * `overflow-x: scroll`. Returns the scrolling container, or `null` when
- * there is none (the element is a true page-level offender).
+ * True when a computed style clips horizontal overflow. Checks the
+ * `overflow-x` longhand first, then the `overflow` shorthand — some engines
+ * (and jsdom) only populate the shorthand when it was authored as one.
+ */
+function clipsHorizontalOverflow(style: CSSStyleDeclaration): boolean {
+  if (CLIPPING_OVERFLOW.has(style.overflowX)) return true;
+  // The shorthand serializes as `<x> [<y>]`, so the first component is x.
+  const shorthandX = (style.overflow || "").split(/\s+/)[0];
+  return shorthandX !== undefined && CLIPPING_OVERFLOW.has(shorthandX);
+}
+
+/**
+ * Walks up from `node` looking for an ancestor that clips horizontal
+ * overflow (`overflow-x`/`overflow` set to `auto`, `scroll`, or `hidden`).
+ * Returns the clipping container, or `null` when there is none (the element
+ * is a true page-level offender).
+ *
+ * `styleCache` memoizes `getComputedStyle` per ancestor for the duration of
+ * one {@link scan}, so a wide subtree does not recompute the same styles for
+ * every overflowing child.
  */
 function findScrollableAncestor(
   node: Element | null,
-  win?: Window,
+  win: Window,
+  styleCache: Map<Element, CSSStyleDeclaration>,
 ): HTMLElement | null {
-  const currentWin = win || node?.ownerDocument?.defaultView || window;
-  const doc = node?.ownerDocument || document;
-  const body = doc?.body;
+  const doc = node?.ownerDocument ?? win.document;
+  const body = doc.body;
+  const root = doc.documentElement;
   let cur: Element | null = node ? node.parentElement : null;
-  while (cur && body && cur !== body && cur !== doc.documentElement) {
-    const style = currentWin.getComputedStyle(cur);
-    if (
-      style.overflowX === "auto" ||
-      style.overflowX === "scroll"
-    ) {
-      return cur as HTMLElement;
+  while (cur && cur !== body && cur !== root) {
+    let style = styleCache.get(cur);
+    if (!style) {
+      style = win.getComputedStyle(cur);
+      styleCache.set(cur, style);
     }
+    if (clipsHorizontalOverflow(style)) return cur as HTMLElement;
     cur = cur.parentElement;
   }
   return null;
@@ -145,10 +169,11 @@ export function dedupeOffenders(raw: HTMLElement[]): HTMLElement[] {
 
 /**
  * Scans the whole document for elements wider than the viewport: `offsetWidth`
- * greater than the viewport OR a right edge beyond `innerWidth`. The widget's
- * own host element (and its subtree) is always skipped. The raw list is then
- * run through {@link dedupeOffenders}, so `offenders` contains only root-level
- * elements — never a child of another offender.
+ * greater than the viewport OR a right edge beyond `innerWidth`. Elements
+ * clipped by an ancestor with non-visible horizontal overflow are ignored.
+ * The widget's own host element (and its subtree) is always skipped. The raw
+ * list is then run through {@link dedupeOffenders}, so `offenders` contains
+ * only root-level elements — never a child of another offender.
  */
 export function scan(
   doc: Document,
@@ -157,6 +182,9 @@ export function scan(
 ): HTMLElement[] {
   const viewport = getViewportWidth(win);
   const raw: HTMLElement[] = [];
+  // One computed-style cache per scan: overflowing siblings commonly share
+  // the same ancestor chain, so each ancestor is measured only once.
+  const styleCache = new Map<Element, CSSStyleDeclaration>();
   const all = doc.querySelectorAll("*");
   for (const node of all) {
     if (host && (node === host || host.contains(node))) continue;
@@ -167,9 +195,10 @@ export function scan(
       el.offsetWidth > viewport ||
       isExceedingViewport(el, viewport)
     ) {
-      // Skip elements that live inside an intentionally scrolling container
-      // (overflow-x: auto|scroll) — those are not true page offenders.
-      const scrollableParent = findScrollableAncestor(el, win);
+      // Skip elements clipped by an ancestor with non-visible horizontal
+      // overflow (overflow-x/overflow: auto|scroll|hidden) — those live in an
+      // intentional scroll container/carousel, not in the page layout.
+      const scrollableParent = findScrollableAncestor(el, win, styleCache);
       if (!scrollableParent) {
         raw.push(el);
       }
@@ -307,6 +336,9 @@ export function scanHighlightTargets(
  * MUTATION-SAFE: before add()/remove() it checks whether the class state
  * really changed, so in a stable layout a repeated scan does not touch the
  * DOM (no attribute flicker in DevTools, no observer feedback loop).
+ *
+ * `targets` may be supplied by the caller's read phase to keep all layout
+ * measurements out of the write phase; when omitted they are computed here.
  */
 export function applyHighlights(
   doc: Document,
@@ -314,27 +346,33 @@ export function applyHighlights(
   offenders: HTMLElement[],
   host: HTMLElement | null,
   viewport: number,
+  targets?: Element[],
 ): void {
   if (!highlighted) {
-    // Turning the mode off: remove the manual highlight class, but preserve
-    // .dcso-is-overflowing on actual detected offenders so the status
-    // indicator is never wrong.
+    // Turning the mode off removes ONLY the manual highlight class. The
+    // .dcso-is-overflowing marker stays on actual detected offenders so the
+    // status indicator is never wrong — stale markers are dropped.
     const els = doc.querySelectorAll(".dcso-highlighted");
     for (const el of els) {
       el.classList.remove("dcso-highlighted");
     }
+    const auto = new Set<Element>(offenders);
+    for (const el of doc.querySelectorAll(".dcso-is-overflowing")) {
+      if (!auto.has(el)) el.classList.remove("dcso-is-overflowing");
+    }
     return;
   }
 
-  const targets = scanHighlightTargets(doc, offenders, host, viewport);
-  const desired = new Set(targets);
+  const highlightTargets =
+    targets ?? scanHighlightTargets(doc, offenders, host, viewport);
+  const desired = new Set(highlightTargets);
 
   // Remove .dcso-highlighted from elements that fell out of the target set.
   for (const el of doc.querySelectorAll(".dcso-highlighted")) {
     if (!desired.has(el)) el.classList.remove("dcso-highlighted");
   }
   // Add .dcso-highlighted to new targets (only if the class is not there yet).
-  for (const el of targets) {
+  for (const el of highlightTargets) {
     if (!el.classList.contains("dcso-highlighted")) {
       el.classList.add("dcso-highlighted");
     }
@@ -439,6 +477,7 @@ export class OverflowDetector implements DebugCssOverflowController {
   private scanTimer = 0;
   private resizeEndTimer = 0;
   private _rafPending = false;
+  private _pendingWrite: (() => void) | null = null;
   private lastReportKey = "";
   private _destroyed = false;
 
@@ -567,10 +606,19 @@ export class OverflowDetector implements DebugCssOverflowController {
     const win = window;
     const host = this.widget ? this.widget.host : null;
 
-    // ── READ PHASE ── perform all layout-reading DOM queries first ──
+    // ── READ PHASE ── every layout measurement happens here, before any DOM
+    // mutation. The results are passed to the write phase as plain data.
     const pageOverflow = isPageOverflowing(win);
     const offenders = scan(document, host, win);
     const viewport = getViewportWidth(win);
+    const innerWidth = win.innerWidth;
+    const highlighted = this._highlighted;
+    const offenderInfo = firstOffenderInfo(offenders, innerWidth);
+    const maxOverflow = maxOverflowOf(offenders, win);
+    const highlightTargets = highlighted
+      ? scanHighlightTargets(document, offenders, host, viewport)
+      : [];
+
     const changed =
       pageOverflow !== this._state.pageOverflow ||
       offenders.length !== this._state.offenderCount;
@@ -582,12 +630,26 @@ export class OverflowDetector implements DebugCssOverflowController {
       overflowing: pageOverflow || offenders.length > 0,
     };
 
-    // ── WRITE PHASE ── batch all DOM mutations in a single animation frame
-    // to avoid synchronous reflows between queries and widget updates.
+    // Console reporting reads geometry, so it belongs to the read phase too.
+    this.report(offenders);
+
+    // ── WRITE PHASE ── only mutations from here on; batched into a single
+    // animation frame so no forced synchronous layout can occur.
     this.scheduleRafWrite(() => {
-      this.report(offenders);
-      this.updateWidget(offenders);
-      applyHighlights(document, this._highlighted, offenders, host, viewport);
+      this.updateWidget(
+        offenders.length,
+        offenderInfo,
+        maxOverflow,
+        innerWidth,
+      );
+      applyHighlights(
+        document,
+        highlighted,
+        offenders,
+        host,
+        viewport,
+        highlightTargets,
+      );
     });
 
     if (changed) this.notify();
@@ -682,6 +744,7 @@ export class OverflowDetector implements DebugCssOverflowController {
     window.clearTimeout(this.scanTimer);
     window.clearTimeout(this.resizeEndTimer);
     this._rafPending = false;
+    this._pendingWrite = null;
 
     this.domObserver?.disconnect();
     this.domObserver = null;
@@ -726,12 +789,19 @@ export class OverflowDetector implements DebugCssOverflowController {
       : "Show metrics badge in minimized state";
   }
 
-  /** Updates every dynamic widget text/class from the current scan. */
-  private updateWidget(offenders: HTMLElement[]): void {
+  /**
+   * Updates every dynamic widget text/class from the current scan. Receives
+   * precomputed measurements from {@link refresh}'s read phase, so it performs
+   * no layout reads of its own.
+   */
+  private updateWidget(
+    count: number,
+    info: OffenderInfo | null,
+    maxOverflow: number,
+    innerWidth: number,
+  ): void {
     const w = this.widget;
     if (!w) return;
-    const count = offenders.length;
-    const inner = window.innerWidth;
     const overflowing = this._state.overflowing;
 
     // classList.toggle(force) does not mutate the DOM when the state matches.
@@ -741,10 +811,10 @@ export class OverflowDetector implements DebugCssOverflowController {
 
     // Badge/status: [viewport width]px · [status], e.g. "932px · OK".
     const statusText = this._state.pageOverflow
-      ? `${inner}px · OVERFLOW`
+      ? `${innerWidth}px · OVERFLOW`
       : count === 0
-        ? `${inner}px · OK`
-        : `${inner}px · ${count} overflowing`;
+        ? `${innerWidth}px · OK`
+        : `${innerWidth}px · ${count} overflowing`;
     setText(w.status, statusText);
 
     const tipText = this._state.pageOverflow
@@ -754,14 +824,13 @@ export class OverflowDetector implements DebugCssOverflowController {
         : `${count} ${plural(count)} overflowing`;
     setText(w.tooltipStatus, tipText);
 
-    const vpText = `Viewport width: ${inner}px`;
+    const vpText = `Viewport width: ${innerWidth}px`;
     setText(w.tooltipViewport, vpText);
 
     // Top-offender block in the tooltip (hidden when there are none). The
     // block opens with the total offender count, then details the offender
     // with the largest right edge — the same element that drives the badge's
     // "+{maxOverflow}px" value.
-    const info = overflowing ? firstOffenderInfo(offenders, inner) : null;
     w.tooltipOffender.classList.toggle("dcso-hidden", !info);
     if (info) {
       setText(w.tooltipOffCount, `Offending elements: ${count}`);
@@ -789,13 +858,9 @@ export class OverflowDetector implements DebugCssOverflowController {
     // Minimized badge: "{count} el. · {viewport}px · +{maxOverflow}px" when
     // overflowing (maxOverflow = the TRUE page overflow — the largest
     // right-edge excess across all offenders), or "0 el. · {viewport}px · OK".
-    let badgeText: string;
-    if (overflowing) {
-      const maxOverflow = maxOverflowOf(offenders, window);
-      badgeText = `${count} el. · ${inner}px · +${maxOverflow}px`;
-    } else {
-      badgeText = `0 el. · ${inner}px · OK`;
-    }
+    const badgeText = overflowing
+      ? `${count} el. · ${innerWidth}px · +${maxOverflow}px`
+      : `0 el. · ${innerWidth}px · OK`;
     setText(w.badge, badgeText);
   }
 
@@ -842,16 +907,21 @@ export class OverflowDetector implements DebugCssOverflowController {
 
   /**
    * Batches DOM writes into a single animation frame to prevent layout
-   * thrashing.  Falls back to synchronous execution in environments without
-   * requestAnimationFrame (e.g. jsdom in tests).
+   * thrashing. Only the latest scheduled payload runs, so a scan that finishes
+   * before the frame supersedes the previous one (whose precomputed
+   * measurements are already stale). Falls back to synchronous execution in
+   * environments without requestAnimationFrame (e.g. jsdom in tests).
    */
   private scheduleRafWrite(fn: () => void): void {
     if (!IS_JSDOM && typeof requestAnimationFrame !== "undefined") {
-      if (this._rafPending) return; // coalesce: the pending frame will see the latest state
+      this._pendingWrite = fn;
+      if (this._rafPending) return;
       this._rafPending = true;
       requestAnimationFrame(() => {
         this._rafPending = false;
-        fn();
+        const write = this._pendingWrite;
+        this._pendingWrite = null;
+        write?.();
       });
     } else {
       // Synchronous fallback: jsdom (tests) or environments without rAF.
