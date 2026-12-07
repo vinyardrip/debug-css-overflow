@@ -39,3 +39,11 @@ coverage/
 # Keep screenshot assets for README
 !.github/
 !.github/assets/
+
+# Context Keeper
+.ck/*.bak
+.ck/*.md.gz
+.ck/state.json
+
+# ck migration backups (see `ck migrate --apply`)
+.ck_backup_*/
